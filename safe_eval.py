@@ -25,7 +25,28 @@ ALLOWED_FUNCS = {
 def evaluate_formula(formula, context=None):
     context = context or {}
     tree = ast.parse(formula, mode="eval")
+    # Validate AST nodes are within the allowed whitelist to prevent abuse.
+    _validate_ast(tree)
     return _eval_node(tree.body, context)
+
+def _validate_ast(node):
+    allowed = (
+        ast.Expression,
+        ast.BinOp,
+        ast.UnaryOp,
+        ast.Constant,
+        ast.Name,
+        ast.Call,
+        ast.Load,
+        ast.Add,
+        ast.Sub,
+        ast.Mult,
+        ast.Div,
+        ast.USub,
+    )
+    for n in ast.walk(node):
+        if not isinstance(n, allowed):
+            raise ValueError(f"unsupported node in formula: {type(n).__name__}")
 
 
 def _eval_node(node, context):

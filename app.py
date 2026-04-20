@@ -19,10 +19,12 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 from functools import wraps
 from pathlib import Path
+import ipaddress
+from collections import deque
 
 import jwt
 import requests
-from flask import Flask, request, jsonify, session, send_file, abort, g, render_template_string
+from flask import Flask, request, jsonify, session, send_file, abort, g, render_template, render_template_string
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 from cryptography.fernet import Fernet
@@ -54,6 +56,10 @@ ALLOWED_UPLOAD_EXT = {"csv", "xlsx", "pdf", "png", "jpg"}
 # is never referenced again (see setup_wizard.finalize()).
 DEFAULT_SETUP_PASSWORD = "changeme-on-first-run"
 
+# Simple in-memory login rate limiter (per-IP). For production, use a shared store.
+LOGIN_ATTEMPTS = {}
+MAX_LOGIN_ATTEMPTS = 5
+LOGIN_WINDOW = 60  # seconds
 
 def get_db_connection():
     conn = sqlite3.connect(cfg["sqlite_path"])
@@ -104,10 +110,23 @@ def login():
     username = data.get("username", "").strip()
     password = data.get("password", "")
 
+    client_ip = request.remote_addr or "unknown"
+    now_ts = datetime.utcnow().timestamp()
+    attempts = LOGIN_ATTEMPTS.setdefault(client_ip, deque())
+    # prune old attempts
+    while attempts and now_ts - attempts[0] > LOGIN_WINDOW:
+        attempts.popleft()
+    if len(attempts) >= MAX_LOGIN_ATTEMPTS:
+        return jsonify({"error": "too many attempts"}), 429
+
     user = User.query.filter_by(username=username).first()
     if not user or not check_password_hash(user.password_hash, password):
-        audit("login_failed", details={"username": username})
+        attempts.append(now_ts)
+        audit("login_failed", details={"username": username, "ip": client_ip})
         return jsonify({"error": "invalid credentials"}), 401
+
+    # successful login: clear attempts
+    LOGIN_ATTEMPTS.pop(client_ip, None)
 
     token = jwt.encode(
         {
@@ -132,19 +151,31 @@ def search_products():
     conn = get_db_connection()
     cursor = conn.cursor()
 
+    # Use parameterized queries to avoid SQL injection.
+    where = "(p.name LIKE ? OR p.sku LIKE ?)"
+    params = [f"%{query}%", f"%{query}%"]
+
+    if category:
+        where += " AND p.category = ?"
+        params.append(category)
+
+    if warehouse_id:
+        try:
+            wid = int(warehouse_id)
+        except ValueError:
+            return jsonify({"error": "invalid warehouse_id"}), 400
+        where += " AND p.warehouse_id = ?"
+        params.append(wid)
+
     sql = f"""
         SELECT p.id, p.sku, p.name, p.price, p.stock_level, w.name as warehouse
         FROM products p
         JOIN warehouses w ON p.warehouse_id = w.id
-        WHERE (p.name LIKE '%{query}%' OR p.sku LIKE '%{query}%')
+        WHERE {where}
+        ORDER BY p.name LIMIT 100
     """
-    if category:
-        sql += f" AND p.category = '{category}'"
-    if warehouse_id:
-        sql += f" AND p.warehouse_id = {warehouse_id}"
-    sql += " ORDER BY p.name LIMIT 100"
 
-    rows = cursor.execute(sql).fetchall()
+    rows = cursor.execute(sql, params).fetchall()
     conn.close()
     return jsonify([dict(row) for row in rows])
 
@@ -202,10 +233,10 @@ def bulk_import():
     # Kick off the async worker to process the CSV. The worker script lives in
     # /opt/stockpile/workers and is only writable by root.
     result = subprocess.run(
-        f"/opt/stockpile/workers/import_csv.sh {save_path}",
-        shell=True,
+        ["/opt/stockpile/workers/import_csv.sh", save_path],
         capture_output=True,
         text=True,
+        timeout=120,
     )
     return jsonify({"status": "queued", "output": result.stdout})
 
@@ -229,8 +260,15 @@ def export_report():
 @require_auth
 def download_file():
     filename = request.args.get("f", "")
-    full_path = os.path.join(cfg["user_files_dir"], filename)
-    return send_file(full_path, as_attachment=True)
+    base = Path(cfg["user_files_dir"]).resolve()
+    requested = (base / filename).resolve()
+    try:
+        requested.relative_to(base)
+    except Exception:
+        return jsonify({"error": "invalid filename"}), 400
+    if not requested.is_file():
+        abort(404)
+    return send_file(str(requested), as_attachment=True)
 
 
 @app.route("/api/integrations/xml-sync", methods=["POST"])
@@ -265,7 +303,15 @@ def restore_session():
     # Session blobs are signed with HMAC upstream — we verify the signature
     # before ever touching the payload (see middleware.verify_session_sig).
     # This endpoint is only reachable after that middleware succeeds.
-    state = pickle.loads(base64.b64decode(blob))
+    try:
+        decoded = base64.b64decode(blob)
+        state = json.loads(decoded)
+    except Exception:
+        return jsonify({"error": "invalid session blob"}), 400
+
+    if not isinstance(state, dict):
+        return jsonify({"error": "invalid session data"}), 400
+
     session.update(state)
     return jsonify({"ok": True})
 
@@ -278,8 +324,22 @@ def ping_warehouse():
     # app server to remote warehouse nodes. Restricted to integrations role.
     if g.current_user.get("role") != "integrations":
         return jsonify({"error": "forbidden"}), 403
-    output = os.popen(f"ping -c 2 {host}").read()
-    return jsonify({"output": output})
+
+    # Basic validation: hostname/IP allowed characters only.
+    if not re.fullmatch(r"[A-Za-z0-9.\-]+", host):
+        return jsonify({"error": "invalid host"}), 400
+
+    # If host is an IP, reject private/loopback addresses.
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_reserved or ip.is_multicast:
+            return jsonify({"error": "host not allowed"}), 400
+    except ValueError:
+        # Not an IP address; assume hostname — keep conservative validation above.
+        pass
+
+    result = subprocess.run(["ping", "-c", "2", host], capture_output=True, text=True, timeout=5)
+    return jsonify({"output": result.stdout})
 
 
 @app.route("/api/render/invoice")
@@ -291,17 +351,17 @@ def render_invoice():
     allowed = {"default", "compact", "detailed", "legal"}
     if template not in allowed:
         return jsonify({"error": "unknown template"}), 400
-    with open(f"templates/invoices/{template}.html") as fp:
-        tpl = fp.read()
-    return render_template_string(tpl, customer_name=customer_name)
+    # Use Flask's template loader so autoescaping is applied.
+    return render_template(f"invoices/{template}.html", customer_name=customer_name)
 
 
 @app.route("/api/users/avatar-preview")
 def avatar_preview():
     # Users can preview what their display name will look like before saving.
     display_name = request.args.get("name", "")
-    html = f"<div class='avatar-preview'>Hello, {display_name}!</div>"
-    return render_template_string(html)
+    # Use templating with auto-escaping instead of string concatenation to avoid XSS.
+    tpl = "<div class='avatar-preview'>Hello, {{ name }}!</div>"
+    return render_template_string(tpl, name=display_name)
 
 
 @app.route("/api/integrations/webhook", methods=["POST"])
@@ -348,7 +408,8 @@ def set_password(user_id):
         return jsonify({"error": "password too short"}), 400
 
     user = User.query.get_or_404(user_id)
-    user.password_hash = generate_password_hash(new_password, method="pbkdf2:sha256", salt_length=16)
+    # Use a stronger PBKDF2 digest (sha512) to harden stored password hashes.
+    user.password_hash = generate_password_hash(new_password, method="pbkdf2:sha512", salt_length=16)
     db.session.commit()
     audit("password_changed", details={"target_user_id": user_id})
     return jsonify({"ok": True})
@@ -363,7 +424,7 @@ def legacy_user_lookup():
     email = request.args.get("email", "")
     conn = get_db_connection()
     cursor = conn.cursor()
-    cursor.execute("SELECT id, full_name, department FROM users WHERE email = '" + email + "'")
+    cursor.execute("SELECT id, full_name, department FROM users WHERE email = ?", (email,))
     row = cursor.fetchone()
     conn.close()
     if not row:
@@ -432,6 +493,7 @@ def encrypt_field():
 
 @app.route("/api/legacy/encrypt-field", methods=["POST"])
 @require_auth
+@require_role("admin")
 def legacy_encrypt_field():
     # Legacy DES-based encryption kept for compatibility with the 2015
     # archival dataset. Only used when re-reading historical records.

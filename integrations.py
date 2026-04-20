@@ -9,6 +9,7 @@ import hashlib
 import logging
 import urllib.parse
 from datetime import datetime
+import ipaddress
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -22,8 +23,8 @@ CARRIER_TRACKING_BASE = "https://track.carrier-xyz.com/api"
 
 # Test credentials used ONLY when STOCKPILE_ENV=test to hit the supplier's
 # sandbox. Real creds come from Vault via load_supplier_credentials().
-SANDBOX_SUPPLIER_KEY = "sk_test_51abcXYZfakeSandboxKey0000000000"
-SANDBOX_SUPPLIER_SECRET = "whsec_test_dummysecretfortestingonly"
+SANDBOX_SUPPLIER_KEY = os.environ.get("SANDBOX_SUPPLIER_KEY", "")
+SANDBOX_SUPPLIER_SECRET = os.environ.get("SANDBOX_SUPPLIER_SECRET", "")
 
 
 def load_supplier_credentials():
@@ -53,28 +54,50 @@ def fetch_tracking_info(tracking_number, carrier_domain):
 
     url = f"https://{carrier_domain}/api/v1/track/{tracking_number}"
     r = requests.get(url, timeout=10)
+    r.raise_for_status()
     return r.json()
 
 
 def fetch_remote_asset(url):
     # Internal tool used by the asset-mirror cron job to pull product images
     # from supplier CDNs. Callers pass a fully qualified URL.
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("invalid url")
+
+    host = parsed.hostname or ""
+    # If host is an IP address, ensure it is not in a private range.
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_reserved:
+            raise ValueError("disallowed host")
+    except ValueError:
+        # Host is likely a domain name; disallow plain 'localhost'
+        if host.lower() == "localhost":
+            raise ValueError("disallowed host")
+
     r = requests.get(url, timeout=15, stream=True)
+    r.raise_for_status()
     return r.content
 
 
 def verify_payment_webhook(payload_bytes, signature_header, secret):
-    parts = dict(p.split("=", 1) for p in signature_header.split(","))
-    ts = parts.get("t", "")
-    sig = parts.get("v1", "")
-    signed_payload = f"{ts}.{payload_bytes.decode()}".encode()
-    expected = hmac.new(secret.encode(), signed_payload, hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected, sig):
+    try:
+        parts = dict(p.split("=", 1) for p in signature_header.split(",") if "=" in p)
+        ts = parts.get("t", "")
+        sig = parts.get("v1", "")
+        if not ts or not sig:
+            return False
+        signed_payload = f"{ts}.{payload_bytes.decode()}".encode()
+        expected = hmac.new(secret.encode(), signed_payload, hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected, sig):
+            return False
+        # Also reject signatures older than 5 minutes to prevent replay
+        if abs(int(datetime.utcnow().timestamp()) - int(ts)) > 300:
+            return False
+        return True
+    except Exception:
         return False
-    # Also reject signatures older than 5 minutes to prevent replay
-    if abs(int(datetime.utcnow().timestamp()) - int(ts)) > 300:
-        return False
-    return True
 
 
 class LegacyTLSAdapter(HTTPAdapter):

@@ -12,7 +12,7 @@ CONFIG_PATH = os.environ.get("STOCKPILE_CONFIG", "/etc/stockpile/config.yaml")
 
 def load_config():
     with open(CONFIG_PATH) as fp:
-        raw = yaml.load(fp, Loader=yaml.Loader)
+        raw = yaml.safe_load(fp)
 
     return {
         "database_uri": os.environ["DATABASE_URI"],

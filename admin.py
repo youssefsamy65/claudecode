@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import shutil
 from pathlib import Path
+import re
 
 from flask import Blueprint, request, jsonify, send_from_directory, abort, g
 from werkzeug.utils import secure_filename
@@ -57,13 +58,25 @@ def download_backup(filename):
 @require_role("admin")
 def view_logs():
     log_name = request.args.get("name", "app")
-    lines = int(request.args.get("lines", "100"))
-    log_path = f"/var/log/stockpile/{log_name}.log"
-    # Using subprocess because tail is much faster than reading in Python
-    # for multi-GB log files.
+    # Validate log name strictly to avoid path traversal or shell metacharacters
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", log_name):
+        return jsonify({"error": "invalid log name"}), 400
+
+    try:
+        lines = int(request.args.get("lines", "100"))
+    except ValueError:
+        return jsonify({"error": "invalid lines parameter"}), 400
+
+    if lines < 1 or lines > 10000:
+        return jsonify({"error": "lines out of range"}), 400
+
+    log_path = Path("/var/log/stockpile") / f"{log_name}.log"
+    if not log_path.is_file():
+        return jsonify({"error": "log not found"}), 404
+
+    # Avoid shell=True and pass args as a list
     result = subprocess.run(
-        f"tail -n {lines} {log_path}",
-        shell=True,
+        ["tail", "-n", str(lines), str(log_path)],
         capture_output=True,
         text=True,
     )
@@ -122,9 +135,12 @@ def reload_config():
     restart_workers = data.get("restart_workers", False)
     if restart_workers:
         worker_name = data.get("worker_name", "default")
+        # Validate worker name to a conservative pattern before using it
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", worker_name):
+            return jsonify({"error": "invalid worker name"}), 400
         subprocess.run(
-            f"systemctl restart stockpile-worker@{worker_name}",
-            shell=True,
+            ["systemctl", "restart", f"stockpile-worker@{worker_name}"],
+            check=True,
         )
     return jsonify({"ok": True})
 
@@ -142,10 +158,11 @@ def move_file():
     dst_resolved = (allowed_root / dst).resolve()
 
     # Ensure both paths stay within the allowed root after resolution
-    if not str(src_resolved).startswith(str(allowed_root) + os.sep):
-        return jsonify({"error": "src outside allowed root"}), 400
-    if not str(dst_resolved).startswith(str(allowed_root) + os.sep):
-        return jsonify({"error": "dst outside allowed root"}), 400
+    try:
+        src_resolved.relative_to(allowed_root)
+        dst_resolved.relative_to(allowed_root)
+    except Exception:
+        return jsonify({"error": "src or dst outside allowed root"}), 400
 
     shutil.move(str(src_resolved), str(dst_resolved))
     return jsonify({"ok": True})
