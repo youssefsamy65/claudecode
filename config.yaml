@@ -1,0 +1,20 @@
+# config.yaml
+
+# Where SQLite database file should live (if using sqlite)
+sqlite_path: "app.db"
+
+# Directories for uploads, reports, and user files
+upload_folder: "uploads"
+reports_dir: "reports"
+user_files_dir: "user_files"
+profile_images_dir: "avatars"
+
+# External service URLs
+eval_service_url: "http://localhost:8080"
+
+# Application metadata
+app_version: "2.4.1"
+
+# Optional values (can be left empty if not used)
+smtp_password: ""
+oauth_client_id: ""
